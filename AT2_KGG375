@@ -1,0 +1,187 @@
+# PyQGIS: Process only LOADED layers -> Reproject to EPSG:7855 and clip by B_BOX
+# - Vectors -> GeoPackage, Rasters -> GeoTIFF
+# - Adds outputs back to a group, loading them as real QgsMapLayer objects
+
+import os
+from pathlib import Path
+from qgis.core import (
+    QgsProject, QgsCoordinateReferenceSystem, QgsCoordinateTransform,
+    QgsVectorLayer, QgsRasterLayer, QgsProcessingFeedback, QgsWkbTypes,
+)
+import processing
+
+# ---------- CONFIG ----------
+BBOX_LAYER_NAME = "B_BOX"
+TARGET_EPSG = 7855  # GDA2020 / MGA Zone 55
+OUT_SUBDIR = "mga2020z55_clipped"
+OUTPUT_GROUP = "MGA2020z55 (clipped)"
+# ---------------------------
+
+feedback = QgsProcessingFeedback()
+proj = QgsProject.instance()
+target_crs = QgsCoordinateReferenceSystem(f"EPSG:{TARGET_EPSG}")
+
+# Resolve project directory
+proj_path = proj.fileName()
+if proj_path:
+    project_dir = Path(proj_path).parent
+else:
+    project_dir = Path(proj.homePath() or os.getcwd())
+out_dir = project_dir / OUT_SUBDIR
+out_dir.mkdir(parents=True, exist_ok=True)
+
+print(f"[i] Project dir: {project_dir}")
+print(f"[i] Output dir:  {out_dir}")
+
+# Get B_BOX layer
+bbox_layers = proj.mapLayersByName(BBOX_LAYER_NAME)
+if not bbox_layers:
+    raise RuntimeError(f"Couldn't find a layer called '{BBOX_LAYER_NAME}' in the project.")
+bbox_layer = bbox_layers[0]
+bbox_src_crs = bbox_layer.crs()
+
+# Determine if B_BOX is polygonal (use polygon clip) or not (use extent clip)
+is_bbox_polygonal = False
+if isinstance(bbox_layer, QgsVectorLayer):
+    is_bbox_polygonal = QgsWkbTypes.geometryType(bbox_layer.wkbType()) == QgsWkbTypes.PolygonGeometry
+
+# Build target-CRS extent string for extent-based clipping
+bbox_rect_src = bbox_layer.extent()
+if bbox_src_crs != target_crs:
+    xform = QgsCoordinateTransform(bbox_src_crs, target_crs, proj)
+    bbox_rect_tgt = xform.transform(bbox_rect_src)
+else:
+    bbox_rect_tgt = bbox_rect_src
+
+xmin, xmax = bbox_rect_tgt.xMinimum(), bbox_rect_tgt.xMaximum()
+ymin, ymax = bbox_rect_tgt.yMinimum(), bbox_rect_tgt.yMaximum()
+extent_param = f"{xmin},{xmax},{ymin},{ymax} [EPSG:{TARGET_EPSG}]"
+print(f"[i] Clip extent (EPSG:{TARGET_EPSG}): {extent_param}")
+print(f"[i] Using {'polygon' if is_bbox_polygonal else 'extent'} clipping.")
+
+# Helpers
+def out_path_for(base_name: str, suffix: str) -> Path:
+    return out_dir / f"{base_name}_{suffix}"
+
+def load_vector(path: Path) -> QgsVectorLayer:
+    vl = QgsVectorLayer(str(path), path.stem, "ogr")
+    if not vl.isValid():
+        print(f"[!] Could not load vector layer: {path}")
+    return vl
+
+def load_raster(path: Path) -> QgsRasterLayer:
+    rl = QgsRasterLayer(str(path), path.stem)
+    if not rl.isValid():
+        print(f"[!] Could not load raster layer: {path}")
+    return rl
+
+# Ensure/add a layer group for outputs
+root = proj.layerTreeRoot()
+group = root.findGroup(OUTPUT_GROUP)
+if group is None:
+    group = root.insertGroup(0, OUTPUT_GROUP)
+
+def add_path_to_group(path: Path, is_vector: bool):
+    layer = load_vector(path) if is_vector else load_raster(path)
+    if layer and layer.isValid():
+        proj.addMapLayer(layer, False)
+        group.insertLayer(0, layer)
+        return True
+    return False
+
+# ---------- PROCESS LOADED LAYERS ----------
+def process_vector_layer(vl: QgsVectorLayer):
+    if vl == bbox_layer:
+        return  # skip the bbox layer itself
+
+    base_name = vl.name().replace(" ", "_")
+
+    # Step 1: Reproject to target CRS -> GeoPackage path
+    repro_out = out_path_for(base_name, "mga2020z55.gpkg")
+    r1 = processing.run(
+        "native:reprojectlayer",
+        {"INPUT": vl, "TARGET_CRS": target_crs, "OPERATION": "", "OUTPUT": str(repro_out)},
+        feedback=feedback
+    )
+    # r1["OUTPUT"] is usually a path string; we will use the path we supplied anyway.
+
+    # Step 2: Clip -> GeoPackage path
+    clip_out = out_path_for(base_name, "mga2020z55_clip.gpkg")
+    if is_bbox_polygonal:
+        # Reproject B_BOX polygon to target (in-memory)
+        bbox_reproj = processing.run(
+            "native:reprojectlayer",
+            {"INPUT": bbox_layer, "TARGET_CRS": target_crs, "OPERATION": "", "OUTPUT": "memory:"},
+            feedback=feedback
+        )["OUTPUT"]
+
+        processing.run(
+            "native:clip",
+            {"INPUT": str(repro_out), "OVERLAY": bbox_reproj, "OUTPUT": str(clip_out)},
+            feedback=feedback
+        )
+    else:
+        processing.run(
+            "native:extractbyextent",
+            {"INPUT": str(repro_out), "EXTENT": extent_param, "CLIP": True, "OUTPUT": str(clip_out)},
+            feedback=feedback
+        )
+
+    ok = add_path_to_group(clip_out, is_vector=True)
+    print(f"[{'✓' if ok else '!'}] Vector processed: {clip_out}")
+
+def process_raster_layer(rl: QgsRasterLayer):
+    base_name = rl.name().replace(" ", "_")
+
+    # Step 1: Reproject (warp) -> GeoTIFF path
+    repro_out = out_path_for(base_name, "mga2020z55.tif")
+    r1 = processing.run(
+        "gdal:warpreproject",
+        {
+            "INPUT": rl,
+            "SOURCE_CRS": None,
+            "TARGET_CRS": target_crs,
+            "RESAMPLING": 0,           # nearest; change if needed
+            "NODATA": None,
+            "TARGET_RESOLUTION": None,
+            "OPTIONS": "",
+            "MULTITHREADING": True,
+            "DATA_TYPE": 0,
+            "OUTPUT": str(repro_out)
+        },
+        feedback=feedback
+    )
+
+    # Step 2: Clip by extent -> GeoTIFF path
+    clip_out = out_path_for(base_name, "mga2020z55_clip.tif")
+    processing.run(
+        "gdal:cliprasterbyextent",
+        {
+            "INPUT": str(repro_out),
+            "PROJWIN": extent_param,   # xmin,xmax,ymin,ymax [EPSG:...]
+            "OVERCRS": True,           # PROJWIN is in TARGET_CRS
+            "NODATA": None,
+            "CROP_TO_CUTLINE": False,
+            "KEEP_RESOLUTION": True,
+            "OPTIONS": "",
+            "DATA_TYPE": 0,
+            "OUTPUT": str(clip_out)
+        },
+        feedback=feedback
+    )
+
+    ok = add_path_to_group(clip_out, is_vector=False)
+    print(f"[{'✓' if ok else '!'}] Raster processed: {clip_out}")
+
+print("[i] Processing currently loaded layers...")
+for lyr in list(proj.mapLayers().values()):
+    try:
+        if isinstance(lyr, QgsVectorLayer):
+            if lyr != bbox_layer:
+                process_vector_layer(lyr)
+        elif isinstance(lyr, QgsRasterLayer):
+            process_raster_layer(lyr)
+    except Exception as e:
+        print(f"[!] Skipped '{lyr.name()}': {e}")
+
+print("[✓] Done. Check outputs in:", out_dir)
